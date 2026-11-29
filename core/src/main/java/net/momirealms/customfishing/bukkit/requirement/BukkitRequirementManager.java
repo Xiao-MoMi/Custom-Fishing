@@ -841,12 +841,17 @@ public class BukkitRequirementManager implements RequirementManager<Player> {
                 return Requirement.empty();
             }
             return context -> {
-                Location location = requireNonNull(context.arg(ContextKeys.OTHER_LOCATION));
-                Location startLocation = location.getBlock().isLiquid() ? location.clone() : location.clone().subtract(0, 1, 0);
+                Location location = requireNonNull(context.arg(ContextKeys.OTHER_LOCATION)).clone();
+                SparrowHeart heart = SparrowHeart.getInstance();
+                // Submerged plants have a fluid state even though the block itself is not liquid.
+                int fluidLevel = heart.getFluidData(location).getLevel();
+                if (fluidLevel == 0) {
+                    fluidLevel = heart.getFluidData(location.subtract(0, 1, 0)).getLevel();
+                }
                 int depth = 0;
-                while (startLocation.getBlock().isLiquid()) {
-                    startLocation.subtract(0, 1, 0);
+                while (fluidLevel > 0) {
                     depth++;
+                    fluidLevel = heart.getFluidData(location.subtract(0, 1, 0)).getLevel();
                 }
                 if (depth >= min && depth <= max) return true;
                 if (advanced) ActionManager.trigger(context, actions);
