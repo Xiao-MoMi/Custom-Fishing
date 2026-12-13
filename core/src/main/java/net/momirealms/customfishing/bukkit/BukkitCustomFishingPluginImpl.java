@@ -64,6 +64,7 @@ import org.bukkit.plugin.Plugin;
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -163,29 +164,78 @@ public class BukkitCustomFishingPluginImpl extends BukkitCustomFishingPlugin {
             });
         }
 
-        if (VersionHelper.isFolia()) {
-            Bukkit.getGlobalRegionScheduler().run(getBootstrap(), (scheduledTask) -> {
-                try {
-                    this.integrationManager.delayedLoad();
-                } finally {
-                    this.reload();
+        getScheduler().sync().run(() -> {
+            try {
+                this.integrationManager.delayedLoad();
+            } finally {
+                reloadAsync().thenRun(() -> {
                     if (ConfigManager.metrics()) new Metrics(getBootstrap(), 16648);
-                }
-            });
-        } else {
-            Bukkit.getScheduler().runTask(getBootstrap(), () -> {
-                try {
-                    this.integrationManager.delayedLoad();
-                } finally {
-                    this.reload();
-                    if (ConfigManager.metrics()) new Metrics(getBootstrap(), 16648);
-                }
-            });
-        }
+                });
+            }
+        }, null);
     }
+
+    private boolean stopping;
+    private CompletableFuture<Void> loading;
+    private BukkitStorageManager.Prepared pending;
 
     @Override
     public void reload() {
+        reloadAsync();
+    }
+
+    public synchronized CompletableFuture<Void> reloadAsync() {
+        if (stopping) return CompletableFuture.failedFuture(new IllegalStateException("Stopping"));
+        if (loading != null && !loading.isDone()) return loading;
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        loading = result;
+        BukkitConfigManager configs = (BukkitConfigManager) configManager;
+        BukkitStorageManager storage = (BukkitStorageManager) storageManager;
+        Runnable prepare = () -> {
+            try {
+                var files = configs.readFiles();
+                var prepared = storage.prepare();
+                synchronized (this) {
+                    if (stopping) {
+                        prepared.discard();
+                        return;
+                    }
+                    pending = prepared;
+                }
+                Runnable apply = () -> {
+                    synchronized (this) {
+                        if (stopping) return;
+                        try {
+                            applyReload(configs, files, storage);
+                            logger.info("CustomFishing reload complete");
+                            result.complete(null);
+                        } catch (Throwable failure) {
+                            failReload(result, failure);
+                        }
+                    }
+                };
+                if (VersionHelper.isFolia()) getScheduler().sync().run(apply, null);
+                else apply.run();
+            } catch (Throwable failure) {
+                failReload(result, failure);
+            }
+        };
+        if (VersionHelper.isFolia()) getScheduler().async().execute(prepare);
+        else prepare.run();
+        return result;
+    }
+
+    private synchronized void failReload(CompletableFuture<Void> result, Throwable failure) {
+        if (pending != null) {
+            pending.discard();
+            pending = null;
+        }
+        logger.severe("CustomFishing reload failed", failure);
+        result.completeExceptionally(failure);
+    }
+
+    private void applyReload(BukkitConfigManager configs, BukkitConfigManager.FilesSnapshot files,
+                             BukkitStorageManager storage) {
         MechanicType.reset();
 
         this.itemManager.unload();
@@ -205,7 +255,7 @@ public class BukkitCustomFishingPluginImpl extends BukkitCustomFishingPlugin {
 
         // before ConfigManager
         this.placeholderManager.reload();
-        this.configManager.reload();
+        configs.apply(files);
         // after ConfigManager
         this.debugger = ConfigManager.debug() ? (s) -> logger.info("[DEBUG] " + s.get()) : (s) -> {};
 
@@ -214,7 +264,9 @@ public class BukkitCustomFishingPluginImpl extends BukkitCustomFishingPlugin {
         this.marketManager.reload();
         this.statisticsManager.reload();
         this.bagManager.reload();
-        this.storageManager.reload();
+        var prepared = pending;
+        pending = null;
+        storage.apply(prepared);
         this.fishingManager.reload();
         this.hologramManager.reload();
 
@@ -229,11 +281,20 @@ public class BukkitCustomFishingPluginImpl extends BukkitCustomFishingPlugin {
         this.totemManager.load();
         this.competitionManager.load();
 
+        storage.finishStartup();
         EventUtils.fireAndForget(new CustomFishingReloadEvent(this));
     }
 
     @Override
     public void disable() {
+        synchronized (this) {
+            stopping = true;
+            if (loading != null) loading.cancel(false);
+            if (pending != null) {
+                pending.discard();
+                pending = null;
+            }
+        }
         if (this.eventManager != null) this.eventManager.disable();
         if (this.configManager != null) this.configManager.disable();
         if (this.requirementManager != null) this.requirementManager.disable();

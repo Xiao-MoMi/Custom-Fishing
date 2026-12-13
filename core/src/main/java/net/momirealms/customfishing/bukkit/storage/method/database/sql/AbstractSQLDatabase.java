@@ -62,13 +62,9 @@ public abstract class AbstractSQLDatabase extends AbstractStorage {
                 for (String tableCreationStatement : databaseSchema) {
                     statement.execute(tableCreationStatement);
                 }
-            } catch (SQLException e) {
-                plugin.getPluginLogger().warn("Failed to create tables", e);
             }
-        } catch (SQLException e) {
-            plugin.getPluginLogger().warn("Failed to get sql connection", e);
-        } catch (IOException e) {
-            plugin.getPluginLogger().warn("Failed to get schema resource", e);
+        } catch (SQLException | IOException e) {
+            throw new IllegalStateException("Failed to initialize " + getStorageType() + " schema", e);
         }
     }
 

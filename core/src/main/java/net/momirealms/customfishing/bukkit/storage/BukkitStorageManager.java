@@ -50,7 +50,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
-import java.util.HashSet;
+import java.util.Set;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -60,10 +60,12 @@ import java.util.concurrent.TimeUnit;
 public class BukkitStorageManager implements StorageManager, Listener {
 
     private final BukkitCustomFishingPlugin plugin;
-    private DataStorageProvider dataSource;
+    private volatile DataStorageProvider dataSource;
+    private final Set<UUID> pendingJoins = ConcurrentHashMap.newKeySet();
+    private volatile boolean ready;
     private StorageType previousType;
     private final ConcurrentHashMap<UUID, UserData> onlineUserMap;
-    private final HashSet<UUID> locked;
+    private final Set<UUID> locked;
     private boolean hasRedis;
     private RedisManager redisManager;
     private String serverID;
@@ -71,36 +73,59 @@ public class BukkitStorageManager implements StorageManager, Listener {
 
     public BukkitStorageManager(BukkitCustomFishingPlugin plugin) {
         this.plugin = plugin;
-        this.locked = new HashSet<>();
+        this.locked = ConcurrentHashMap.newKeySet();
         this.onlineUserMap = new ConcurrentHashMap<>();
         Bukkit.getPluginManager().registerEvents(this, plugin.getBootstrap());
     }
 
     @Override
     public void reload() {
+        plugin.reload();
+    }
+
+    public record Prepared(YamlDocument config, DataStorageProvider provider) {
+        public void discard() {
+            if (provider != null) provider.disable();
+        }
+    }
+
+    public Prepared prepare() {
         YamlDocument config = plugin.getConfigManager().loadConfig("database.yml");
-        this.serverID = config.getString("unique-server-id", "default");
         try {
-            config.save(new File(plugin.getBootstrap().getDataFolder(), "database.yml"));
+            config.save(new File(plugin.getDataFolder(), "database.yml"));
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        // Check if storage type has changed and reinitialize if necessary
-        StorageType storageType = StorageType.valueOf(config.getString("data-storage-method", "H2"));
-        if (storageType != previousType) {
-            if (this.dataSource != null) this.dataSource.disable();
-            this.previousType = storageType;
-            switch (storageType) {
-                case H2 -> this.dataSource = new H2Provider(plugin);
-                case JSON -> this.dataSource = new JsonProvider(plugin);
-                case YAML -> this.dataSource = new YAMLProvider(plugin);
-                case SQLite -> this.dataSource = new SQLiteProvider(plugin);
-                case MySQL -> this.dataSource = new MySQLProvider(plugin);
-                case MariaDB -> this.dataSource = new MariaDBProvider(plugin);
-                case MongoDB -> this.dataSource = new MongoDBProvider(plugin);
-            }
-            if (this.dataSource != null) this.dataSource.initialize(config);
-            else plugin.getPluginLogger().severe("No storage type is set.");
+        StorageType type = StorageType.valueOf(config.getString("data-storage-method", "H2"));
+        if (type == previousType) return new Prepared(config, null);
+        DataStorageProvider provider = switch (type) {
+            case H2 -> new H2Provider(plugin);
+            case JSON -> new JsonProvider(plugin);
+            case YAML -> new YAMLProvider(plugin);
+            case SQLite -> new SQLiteProvider(plugin);
+            case MySQL -> new MySQLProvider(plugin);
+            case MariaDB -> new MariaDBProvider(plugin);
+            case MongoDB -> new MongoDBProvider(plugin);
+            case Redis -> throw new IllegalArgumentException("Redis requires a primary database");
+        };
+        try {
+            provider.initialize(config);
+            plugin.getPluginLogger().info("Storage initialized: " + type);
+            return new Prepared(config, provider);
+        } catch (RuntimeException | Error failure) {
+            provider.disable();
+            throw failure;
+        }
+    }
+
+    public void apply(Prepared prepared) {
+        YamlDocument config = prepared.config();
+        this.serverID = config.getString("unique-server-id", "default");
+        if (prepared.provider() != null) {
+            DataStorageProvider old = dataSource;
+            dataSource = prepared.provider();
+            previousType = dataSource.getStorageType();
+            if (old != null) plugin.getScheduler().async().execute(old::disable);
         }
 
         // Handle Redis configuration
@@ -142,6 +167,8 @@ public class BukkitStorageManager implements StorageManager, Listener {
      */
     @Override
     public void disable() {
+        ready = false;
+        pendingJoins.clear();
         HandlerList.unregisterAll(this);
         if (this.timerSaveTask != null)
             this.timerSaveTask.cancel();
@@ -174,6 +201,7 @@ public class BukkitStorageManager implements StorageManager, Listener {
 
     @Override
     public CompletableFuture<Optional<UserData>> getOfflineUserData(UUID uuid, boolean lock) {
+        if (!ready) return CompletableFuture.completedFuture(Optional.empty());
         CompletableFuture<Optional<PlayerData>> optionalDataFuture = dataSource.getPlayerData(uuid, lock, null);
         return optionalDataFuture.thenCompose(optionalUser -> {
             if (optionalUser.isEmpty()) {
@@ -188,12 +216,14 @@ public class BukkitStorageManager implements StorageManager, Listener {
 
     @Override
     public CompletableFuture<Boolean> saveUserData(UserData userData, boolean unlock) {
+        if (!ready) return CompletableFuture.completedFuture(false);
         return dataSource.updatePlayerData(userData.uuid(), userData.toPlayerData(), unlock);
     }
 
     @NotNull
     @Override
     public DataStorageProvider getDataSource() {
+        if (dataSource == null) throw new IllegalStateException("Storage is still starting");
         return dataSource;
     }
 
@@ -206,6 +236,17 @@ public class BukkitStorageManager implements StorageManager, Listener {
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+        pendingJoins.add(uuid);
+        if (ready) startJoin(uuid);
+    }
+
+    public void finishStartup() {
+        ready = true;
+        pendingJoins.forEach(this::startJoin);
+    }
+
+    private void startJoin(UUID uuid) {
+        if (!pendingJoins.remove(uuid)) return;
         locked.add(uuid);
         if (!hasRedis) {
             waitLock(uuid, 1);
@@ -229,6 +270,7 @@ public class BukkitStorageManager implements StorageManager, Listener {
     public void onQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+        pendingJoins.remove(uuid);
         if (locked.contains(uuid))
             return;
 

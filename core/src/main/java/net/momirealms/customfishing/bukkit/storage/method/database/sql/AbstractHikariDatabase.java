@@ -60,8 +60,7 @@ public abstract class AbstractHikariDatabase extends AbstractSQLDatabase {
         Section section = config.getSection(sqlBrand);
 
         if (section == null) {
-            plugin.getPluginLogger().warn("Failed to load database config. It seems that your config is broken. Please regenerate a new one.");
-            return;
+            throw new IllegalArgumentException("Missing database section: " + sqlBrand);
         }
 
         super.tablePrefix = section.getString("table-prefix", "customfishing");
