@@ -56,6 +56,7 @@ dependencies {
 
 tasks {
     shadowJar {
+        manifest.attributes("Implementation-Version" to "2.3.29-jiujiu.1+folia.20261214.3")
         archiveFileName = "CustomFishing-${rootProject.properties["project_version"]}.jar"
         destinationDirectory.set(file("$rootDir/target"))
         relocate("net.kyori", "net.momirealms.customfishing.libraries")

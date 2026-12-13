@@ -19,6 +19,7 @@ package net.momirealms.customfishing.bukkit.command.feature;
 
 import net.kyori.adventure.text.Component;
 import net.momirealms.customfishing.api.BukkitCustomFishingPlugin;
+import net.momirealms.customfishing.bukkit.BukkitCustomFishingPluginImpl;
 import net.momirealms.customfishing.bukkit.command.BukkitCommandFeature;
 import net.momirealms.customfishing.common.command.CustomFishingCommandManager;
 import net.momirealms.customfishing.common.locale.MessageConstants;
@@ -38,8 +39,15 @@ public class ReloadCommand extends BukkitCommandFeature<CommandSender> {
                 .flag(manager.flagBuilder("silent").withAliases("s"))
                 .handler(context -> {
                     long time1 = System.currentTimeMillis();
-                    BukkitCustomFishingPlugin.getInstance().reload();
-                    handleFeedback(context, MessageConstants.COMMAND_RELOAD_SUCCESS, Component.text(System.currentTimeMillis() - time1));
+                    var plugin = (BukkitCustomFishingPluginImpl) BukkitCustomFishingPlugin.getInstance();
+                    plugin.reloadAsync().whenComplete((ignored, error) -> {
+                        if (error == null) {
+                            handleFeedback(context, MessageConstants.COMMAND_RELOAD_SUCCESS,
+                                    Component.text(System.currentTimeMillis() - time1));
+                        } else if (!plugin.getBootstrap().getServer().isStopping()) {
+                            context.sender().sendMessage("§c钓鱼配置加载失败，请查看控制台。");
+                        }
+                    });
                 });
     }
 

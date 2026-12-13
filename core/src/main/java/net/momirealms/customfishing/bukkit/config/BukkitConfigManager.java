@@ -22,7 +22,6 @@ import dev.dejvokep.boostedyaml.YamlDocument;
 import dev.dejvokep.boostedyaml.block.implementation.Section;
 import dev.dejvokep.boostedyaml.dvs.versioning.BasicVersioning;
 import dev.dejvokep.boostedyaml.libs.org.snakeyaml.engine.v2.common.ScalarStyle;
-import dev.dejvokep.boostedyaml.libs.org.snakeyaml.engine.v2.exceptions.ConstructorException;
 import dev.dejvokep.boostedyaml.libs.org.snakeyaml.engine.v2.nodes.Tag;
 import dev.dejvokep.boostedyaml.settings.dumper.DumperSettings;
 import dev.dejvokep.boostedyaml.settings.general.GeneralSettings;
@@ -122,9 +121,15 @@ public class BukkitConfigManager extends ConfigManager {
 
     @Override
     public void load() {
+        apply(readFiles());
+    }
+
+    public record FilesSnapshot(YamlDocument main, Map<File, YamlDocument> contents) {}
+
+    public FilesSnapshot readFiles() {
         String configVersion = CustomFishingProperties.getValue("config");
         try (InputStream inputStream = new FileInputStream(resolveConfig("config.yml").toFile())) {
-            MAIN_CONFIG = YamlDocument.create(
+            YamlDocument main = YamlDocument.create(
                     inputStream,
                     plugin.getResourceStream("config.yml"),
                     GeneralSettings.builder()
@@ -163,12 +168,37 @@ public class BukkitConfigManager extends ConfigManager {
                             .addIgnoredRoute(configVersion, "other-settings.placeholder-register", '.')
                             .build()
             );
-            MAIN_CONFIG.save(resolveConfig("config.yml").toFile());
+            main.save(resolveConfig("config.yml").toFile());
+            Map<File, YamlDocument> contents = new LinkedHashMap<>();
+            for (ConfigType type : ConfigType.values()) {
+                File folder = new File(plugin.getDataFolder(), "contents/" + type.path());
+                if (!folder.exists()) {
+                    plugin.getBootstrap().saveResource("contents/" + type.path() + "/default.yml", false);
+                }
+                Deque<File> folders = new ArrayDeque<>();
+                folders.push(folder);
+                while (!folders.isEmpty()) {
+                    File[] files = folders.pop().listFiles();
+                    if (files == null) continue;
+                    for (File file : files) {
+                        if (file.isDirectory()) {
+                            folders.push(file);
+                        } else if (file.isFile() && file.getName().endsWith(".yml")) {
+                            contents.put(file, loadData(file));
+                        }
+                    }
+                }
+            }
+            return new FilesSnapshot(main, contents);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    public void apply(FilesSnapshot files) {
+        MAIN_CONFIG = files.main();
         this.loadSettings();
-        this.loadConfigs();
+        this.loadConfigs(files.contents());
         this.loadGlobalEffects();
     }
 
@@ -292,38 +322,19 @@ public class BukkitConfigManager extends ConfigManager {
         TranslationManager.forceLocale(TranslationManager.parseLocale(config.getString("force-locale", "")));
     }
 
-    private void loadConfigs() {
-        Deque<File> fileDeque = new ArrayDeque<>();
+    private void loadConfigs(Map<File, YamlDocument> contents) {
         for (ConfigType type : ConfigType.values()) {
-            File typeFolder = new File(plugin.getDataFolder(), "contents" + File.separator + type.path());
-            if (!typeFolder.exists()) {
-                if (!typeFolder.mkdirs()) return;
-                plugin.getBootstrap().saveResource("contents" + File.separator + type.path() + File.separator + "default.yml", false);
-            }
+            File folder = new File(plugin.getDataFolder(), "contents/" + type.path());
             Map<String, Node<ConfigParserFunction>> nodes = type.parser();
-            fileDeque.push(typeFolder);
-            while (!fileDeque.isEmpty()) {
-                File file = fileDeque.pop();
-                File[] files = file.listFiles();
-                if (files == null) continue;
-                for (File subFile : files) {
-                    if (subFile.isDirectory()) {
-                        fileDeque.push(subFile);
-                    } else if (subFile.isFile() && subFile.getName().endsWith(".yml")) {
-                        try {
-                            YamlDocument document = plugin.getConfigManager().loadData(subFile);
-                            for (Map.Entry<String, Object> entry : document.getStringRouteMappedValues(false).entrySet()) {
-                                try {
-                                    if (entry.getValue() instanceof Section section) {
-                                        type.parse(entry.getKey(), section, nodes);
-                                    }
-                                } catch (Exception e) {
-                                    plugin.getPluginLogger().warn("Invalid config " + subFile.getPath() + " - Failed to parse section " + entry.getKey(), e);
-                                }
-                            }
-                        } catch (ConstructorException e) {
-                            plugin.getPluginLogger().warn("Could not load config file: " + subFile.getAbsolutePath() + ". Is it a corrupted file?");
+            for (var file : contents.entrySet()) {
+                if (!file.getKey().toPath().startsWith(folder.toPath())) continue;
+                for (var entry : file.getValue().getStringRouteMappedValues(false).entrySet()) {
+                    try {
+                        if (entry.getValue() instanceof Section section) {
+                            type.parse(entry.getKey(), section, nodes);
                         }
+                    } catch (Exception e) {
+                        plugin.getPluginLogger().warn("Invalid config " + file.getKey() + " - Failed to parse section " + entry.getKey(), e);
                     }
                 }
             }
